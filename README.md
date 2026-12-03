@@ -1,0 +1,159 @@
+# 拯救者 R9000P 2021H — 便携电源下的 CPU 性能释放
+
+> 解决一个具体问题：**不插原厂 300W 砖头、改用 100W PD 便携电源或电池时，CPU 性能被固件锁死。**
+> 这个项目绕过那套锁，把 CPU 功率墙和风扇上限真正抬起来，并且随时可还原。
+
+---
+
+## 问题是什么
+
+联想把性能档位锁在 EC/固件层。当 EC 判定电源是"小电源"（PD 供电或电池）时，会同时做三件事：
+
+| 项目 | 插 300W 原厂 | 插 100W PD |
+| --- | --- | --- |
+| 狂暴模式 | 可用 | **灰掉，不可用** |
+| STAPM 持续功率 | 45W+ | **35W** |
+| PPT FAST 瞬时 | 80W 级 | **40W** |
+| TDC 持续电流 | 60A 级 | **33A**（约 36W，成为隐形瓶颈） |
+| 风扇上限 | 4400 RPM | **3800 RPM，且升速迟缓** |
+
+官方没有提供任何开关能改这些值，LLT、电脑管家、Legion Zone 都只是把请求转发给 EC，EC 拒绝就是拒绝。
+
+## 这个项目做了什么
+
+两条独立的路径，都绕开了联想的档位开关：
+
+1. **CPU 功率墙 —— `ryzenadj` 直写 AMD SMU 的 STAPM / PPT / TDC / EDC / Tctl**，不经过 EC 的模式判断，所以"狂暴模式"灰着也能改。
+2. **风扇曲线 —— 直写 EC 的风扇表**（ITE 端口 `0x4E/0x4F`，表起始 `0xC551`/`0xC541`）。原厂曲线在 90°C 时只给 3800 RPM，且上方再无数据点；改写后 81°C 给 4000、90°C 给 4400。
+
+配套做了两个模式、一键切换、精确还原。
+
+## 实测数据
+
+**日常模式（40W + 风扇 4400）**，16 线程满载：
+
+| 项目 | 原厂 PD 供电 | 日常模式 |
+| --- | --- | --- |
+| STAPM | 35W | 40W |
+| PPT FAST | 40W | 55W |
+| 峰值转速 | 3800 RPM | **4436 RPM** |
+| 满载温度 | 89–92°C | 82–89°C |
+
+**重载模式（45W + 风扇 5000+）**，16 线程 45 秒：
+
+| 时间 | 温度 | SLOW 功耗 | 转速 |
+| --- | --- | --- | --- |
+| 3–9s | 95.0°C | 41–52W | 3157 |
+| 21s | 95.1°C | 54.9W | 4321 |
+| 28–45s | 94.4–95.2°C | 54.8–55.0W | **4991–5109** |
+
+一个反直觉的发现：**风扇拉满后温度并没有下降，而是被换成了功率**——EC 看到散热余量变大，就允许更高的持续功耗（SLOW 稳定 55W，而 4400 转时后段会掉到 45W）。所以这套散热在 45W 时已经到顶。
+
+## 快速开始
+
+```powershell
+git clone https://github.com/Azriyang/legion-cpu-tune.git
+cd legion-cpu-tune
+```
+
+| 双击 | 作用 |
+| --- | --- |
+| **`日常模式.bat`** | CPU 40W + 风扇 4400。**平时用这个** |
+| **`重载模式.bat`** | CPU 45W + 风扇 5000+。编译/渲染时临时用 |
+| `调优-状态.bat` | 只读，查看当前功率墙和风扇表/转速 |
+| `调优-还原.bat` | 全部还原成原厂 |
+| `测试-满载.bat` | 满载压测，实时显示功耗/温度/转速 |
+
+所有脚本都会自己弹 UAC 提权。**改动全部是运行时生效，重启即恢复原厂**，没有做任何开机自启。
+
+细调（PowerShell 里）：
+
+```powershell
+.\tune.ps1 -Mode apply -Preset balanced -FanPreset max   # 等价于重载模式
+.\tune.ps1 -Mode apply -Preset pd -FanPreset standard    # 等价于日常模式
+.\tune.ps1 -Mode apply -SkipFan                          # 只调 CPU
+.\tune.ps1 -Mode status
+.\tune.ps1 -Mode restore
+```
+
+## 目录结构
+
+```
+legion-cpu-tune\
+├─ 日常模式.bat / 重载模式.bat / 调优-状态.bat / 调优-还原.bat / 测试-满载.bat
+├─ tune.ps1              统一入口（apply / restore / status）
+├─ cpu-unlock.ps1        CPU 功率墙实现（ryzenadj）
+├─ stress-test.ps1       压测 + 实时读数
+├─ stock.json            CPU 原始值（还原用）
+├─ README.md
+├─ ryzenadj.exe          v0.16.0 + libryzenadj.dll / inpoutx64.dll
+├─ WinRing0x64.dll/.sys  I/O 驱动（CPU 与风扇都需要）
+├─ src\EcFanTool\        风扇 EC 工具的 C# 源码（可自行编译）
+└─ bin\
+   ├─ EcFanTool.exe      风扇 EC 读写工具（已编译）
+   ├─ fanbackup.json     风扇原始曲线（还原用）
+   ├─ load.ps1           压测负载进程
+   └─ WinRing0x64.dll/.sys
+```
+
+日志写在 `tune.log`、`stress.log`、`bin\ecfan.log`，随时可删。
+
+## 模式与参数
+
+**CPU 预设**（必须 STAPM < SLOW < FAST，否则 FAST 没有意义）：
+
+| 预设 | STAPM | SLOW | FAST | TDC | EDC | Tctl |
+| --- | --- | --- | --- | --- | --- | --- |
+| conservative | 35W | 42W | 48W | 42A | 110A | 90°C |
+| **pd（日常）** | **40W** | **48W** | **55W** | **45A** | **110A** | **92°C** |
+| **balanced（重载）** | **45W** | **55W** | **65W** | **52A** | **130A** | **95°C** |
+| aggressive | 54W | 62W | 76W | 62A | 150A | 97°C |
+
+**风扇预设**（温度断点 48/54/58/62/71/76/81/90°C）：
+
+| 预设 | FAN1 转速 | 说明 |
+| --- | --- | --- |
+| `standard` | 1900 2000 2100 2400 2700 3200 4000 **4400** | 日常，只在高温段发力 |
+| `max` | 2600 2800 3000 3300 3800 4300 4700 **5000** | 重载，实测能到 5109 RPM |
+
+模式切换是**精确设置**：重载 → 日常 会真的把功率降回 40W。
+
+## 原理笔记（踩过的坑）
+
+1. **只抬 STAPM/PPT 没用**：TDC 33A 在 1.1V 下只有约 36W，会先于功率墙撞上。必须同时抬 TDC/EDC。
+2. **SLOW 必须高于 STAPM**：SLOW 是 5 秒平均，设成和 STAPM 一样，FAST 就永远用不上。
+3. **ryzenadj v0.19.0 在本机写入必崩**（`0xC0000005`，值其实写进去了，但每次写都留一条 WER 记录）；v0.16.0 正常返回 0，所以仓库里放的是 v0.16.0。
+4. **官方风扇接口是空壳**：`LENOVO_FAN_METHOD.Fan_Get_Table` 返回空，`Fan_Set_FullSpeed` 无效，`GAMEZONE.IsSupportFanCooling` 返回 0。只能直接操作 EC。
+5. **EC 风扇表有回差**：升温/降温用两套阈值，且 ACC/DEC=2 有斜率限制，所以实际转速不会严格等于表值。
+
+## 兼容性
+
+**只在 Legion R9000P 2021H（`82JQ` / BIOS `GKCN65WW` / Ryzen 7 5800H / RTX 3060）上验证过。**
+
+EC 寄存器地址、风扇表结构、SMU 接口都是机型相关的。其他机型**不要直接套用**——先用 `bin\EcFanTool.exe status` 只读确认读数合理，再考虑写入。
+
+判断读数是否可信：整段读出全 `0xFF` 或全 `0x00` 说明映射对不上，必须停手。
+
+## 风险与免责
+
+- **不会蓝屏**：改的是 SMU 功率寄存器和 EC 风扇表，不涉及电压、频率曲线、内核结构。
+- **真正的失败模式是硬断电**：超出供电能力时触发 BMS/适配器保护，瞬间断电（无蓝屏、无转储），未保存的工作会丢。按上表参数不会触发：CPU 40–45W + 其余 25W，离 100W 上限还有余量。
+- **温度**：重载模式会长时间停在 95°C。适合 10–30 分钟的构建/渲染，不建议通宵跑。
+- **保修**：不刷 BIOS、不改 EC 固件，重启即恢复；但后果自负。
+- **杀软**：`WinRing0x64.sys` 属易被标记的驱动，被拦时把本目录加入排除项。
+
+## 第三方组件
+
+| 组件 | 来源 | 说明 |
+| --- | --- | --- |
+| `ryzenadj.exe` 等 | [FlyGoat/RyzenAdj](https://github.com/FlyGoat/RyzenAdj) v0.16.0 | LGPL-3.0 |
+| `WinRing0x64.sys/.dll` | Noriyuki MIYATA (OpenLibSys) | 随 RyzenAdj 分发 |
+| 风扇 EC 寄存器映射 | 参考 [Z4ndyz/LegionGen5-6FanControl](https://github.com/Z4ndyz/LegionGen5-6FanControl_WinRing_Smokeless_I-OPortsMethod) 与 [rango886/LegionFanEmbeddedController](https://github.com/rango886/LegionFanEmbeddedController) | 本项目重新实现了只读探针与写入逻辑 |
+
+本项目自己的脚本与 C# 源码可自由使用。
+
+## 已知限制
+
+- "狂暴模式"的 UI 档位仍然要原厂 300W 适配器才会亮，本项目只解 CPU 和风扇，不动 GPU 的 TGP。
+- Fn+Q 切换性能模式可能导致风扇曲线失效，重新跑一次模式脚本即可。
+- 风扇接口在 BIOS 更新后可能变化，升级 BIOS 后请先只读验证。
