@@ -55,7 +55,7 @@ function Get-CpuPower {
 function Get-GpuPower {
     if (-not (Test-Path $Smi)) { return $null }
     $o = & $Smi --query-gpu=power.draw --format=csv,noheader,nounits 2>&1 | Out-String
-    $m = [regex]::Match($o, '([\d.]+)')
+    $m = [regex]::Match($o, '^\s*([0-9]+(?:\.[0-9]+)?)\s*$', 'Multiline')
     if ($m.Success) { return [double]$m.Groups[1].Value }
     return $null
 }
