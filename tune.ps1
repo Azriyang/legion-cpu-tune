@@ -69,6 +69,17 @@ function Invoke-Fan {
     finally { Pop-Location }
 }
 
+
+function Ensure-MaxCpuState {
+    # Windows 把"处理器最大状态"设成 99% 会关掉 Boost，CPU 死卡基频（3.2GHz）。
+    $guid = 'bc5038f7-23e0-4960-96da-33abaf5935ec'
+    $q = powercfg /query SCHEME_CURRENT SUB_PROCESSOR $guid 2>&1 | Out-String
+    if ($q -match '0x00000064') { return 'ok' }
+    powercfg /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR $guid 100 2>&1 | Out-Null
+    powercfg /setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR $guid 100 2>&1 | Out-Null
+    powercfg /setactive SCHEME_CURRENT 2>&1 | Out-Null
+    return 'fixed'
+}
 # ---------------------------------------------------------------- 入口
 
 if (-not (Test-Admin) -and -not $Force) {
@@ -85,6 +96,8 @@ Write-Log ("===== tune.ps1  Mode={0}  Preset={1}  FanPreset={2}  SkipCpu={3}  Sk
 switch ($Mode) {
 
     'apply' {
+        $state = Ensure-MaxCpuState
+        if ($state -eq 'fixed') { Write-Log '[系统] 处理器最大状态 99% -> 100%（解除基频锁，Boost 恢复）' 'Yellow' }
         if (-not $SkipCpu) {
             Write-Log '[CPU] 应用功率墙 ...' 'Cyan'
             $cpuOut = Invoke-Cpu -CpuMode 'apply' -CpuPreset $Preset

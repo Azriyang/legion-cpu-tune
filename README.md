@@ -139,6 +139,45 @@ PnP 禁用**会保存在系统里，重启后依然生效**。所以：
 
 恢复用 `恢复独显.bat`，立即生效（驱动可能要重启一次才完全加载）。
 
+## CPU 频率卡在 3.2GHz 怎么办
+
+如果你发现 CPU 频率停在 3.2GHz（5800H 的标称基频）不再上升，**不是功率墙的问题**，
+而是 Windows 电源设置里的 **"处理器最大状态"被设成了 99%**。
+
+99% 是经典的"关 Turbo"技巧：系统会认为已经到顶，不再请求 Boost，于是频率正好停在基频。
+
+检查：
+
+```powershell
+powercfg /query SCHEME_CURRENT SUB_PROCESSOR bc5038f7-23e0-4960-96da-33abaf5935ec
+# 看到 "当前交流电源设置索引: 0x00000063"（=99）就是它
+```
+
+`tune.ps1` 现在在应用模式时会自动检查并改回 100%，日志里会打印：
+
+```
+[系统] 处理器最大状态 99% -> 100%（解除基频锁，Boost 恢复）
+```
+
+手动修：
+
+```powershell
+powercfg /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR bc5038f7-23e0-4960-96da-33abaf5935ec 100
+powercfg /setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR bc5038f7-23e0-4960-96da-33abaf5935ec 100
+powercfg /setactive SCHEME_CURRENT
+```
+
+### 修好之后能到多少
+
+| 负载 | 频率 | 说明 |
+| --- | --- | --- |
+| 16 线程满载（45W） | 3.36–3.49 GHz | 全核受功耗和温度限制，属正常 |
+| 单核 / 轻负载 | 3.55–3.87 GHz | 机器已经在 90°C+，Boost 会被温度压住 |
+
+5800H 标称单核最高 4.4GHz，但要冷机 + 瞬时负载才碰得到；这台机器在 95°C 温度墙下稳定在 3.8–3.9GHz。
+想让单核更积极，用 `日常模式.bat`（40W / 92°C）反而可能比 45W 更好——温度低，Boost 留得住。
+
+
 ## 目录结构
 
 ```
